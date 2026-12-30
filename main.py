@@ -1,123 +1,183 @@
-"""Prime Table Queries: pi(x) and prime sums up to 10^7.
+"""Prime Table Queries v2: pi(x) and prime sums up to 10^7.
 
-Ships text tables: wheel-30 candidate pattern bytes (patterns.txt)
-plus pi/sum checkpoints before each block of 210 numbers
-(checkpoints.txt), zlib + base64 (C-speed decoding).
-Large files build prefix lists for every block of 30 in bulk C loops
-(itertools.accumulate / map) and answer each query with one table
-lookup; small files answer from the 210 checkpoints directly so the
-startup cost stays tiny. Checkpoint 0 counts primes 2, 3, 5, so the
-pattern bits only describe numbers coprime to 30; x < 5 is answered
-from a literal table.
+Ships one text table (table.txt, zlib + base64): for each block of
+210 numbers a record with the pi/sum totals before the block in BCD
+(3 + 7 bytes) and the wheel-30 candidate pattern bytes of its seven
+sub-blocks, plus two BCD product tables for count * block_base.
+Queries are answered in bulk: records are gathered with itemgetter,
+the within-block delta is accumulated from the pattern bytes with
+bytes.translate tables and SWAR BCD addition on long integers, and
+the BCD answers are expanded to ASCII with strided slice assignment.
+Checkpoint 0 counts primes 2, 3, 5, so x < 5 is fixed up afterwards.
+Standard library only, no sieve at startup.
 """
 import array
 import base64
+import json
 import os
+import struct
 import zlib
-from itertools import accumulate, repeat
-from operator import add, mul
+from itertools import repeat
+from operator import floordiv, itemgetter, mod
 
 RES = (1, 7, 11, 13, 17, 19, 23, 29)
-SMALL = (b"0 0\n", b"0 0\n", b"1 2\n", b"2 5\n", b"2 5\n")
-
-# Delta tables indexed by pattern * 30 + r: count and residue sum of the
-# pattern primes with residue <= r.
-DC = [0] * (256 * 30)
-DS = [0] * (256 * 30)
-for _p in range(256):
-    _c = 0
-    _s = 0
-    _j = 0
-    for _r in range(30):
-        while _j < 8 and RES[_j] <= _r:
-            if _p >> _j & 1:
-                _c += 1
-                _s += RES[_j]
-            _j += 1
-        DC[_p * 30 + _r] = _c
-        DS[_p * 30 + _r] = _s
-PC = bytes(bin(i).count("1") for i in range(256))
-RS = bytes(sum(RES[j] for j in range(8) if i >> j & 1) for i in range(256))
-
-
 HERE = os.path.dirname(os.path.abspath(__file__))
+POP = bytes(bin(i).count("1") for i in range(256))
+LOW = bytes(0x30 + (i & 15) for i in range(256))
+HIGH = bytes(0x30 + (i >> 4) for i in range(256))
+ISZERO = bytes(1 if i == 0x30 else 0 for i in range(256))
+BCD2BIN = bytes((i >> 4) * 10 + (i & 15) for i in range(256))
+SMALL = tuple(b"\x00" * 5 + pi + b" " + b"\x00" * 12 + total + b"\n"
+              for pi, total in ((b"0", b"0"), (b"0", b"0"), (b"1", b"2"),
+                                (b"2", b"5"), (b"2", b"5")))
 
 
-def load_patterns():
-    with open(os.path.join(HERE, "patterns.txt"), "rb") as fh:
-        return zlib.decompress(base64.b64decode(fh.read()))
+def _bcd2(v):
+    return bytes((v % 10) | ((v // 10 % 10) << 4) for v in [v]) if False else \
+        bytes([v % 10 | (v // 10 % 10) << 4, v // 100 % 10 | (v // 1000 % 10) << 4])
 
 
-def load_checkpoints():
-    with open(os.path.join(HERE, "checkpoints.txt"), "rb") as fh:
+MASK = []
+OFF_LOW = []
+OFF_HIGH = []
+for _s in range(7):
+    _m = bytearray(256)
+    for _r in range(210):
+        if _r >= 30 * (_s + 1):
+            _m[_r] = 255
+        elif _r >= 30 * _s:
+            _m[_r] = sum(1 << j for j in range(8) if RES[j] <= _r - 30 * _s)
+    MASK.append(bytes(_m))
+    _lo = bytearray(256)
+    _hi = bytearray(256)
+    for _v in range(256):
+        _off = sum(30 * _s + RES[j] for j in range(8) if _v >> j & 1)
+        _bb = _bcd2(_off)
+        _lo[_v] = _bb[0]
+        _hi[_v] = _bb[1]
+    OFF_LOW.append(bytes(_lo))
+    OFF_HIGH.append(bytes(_hi))
+
+
+def load_table():
+    with open(os.path.join(HERE, "table.txt"), "rb") as fh:
         lines = fh.read().split()
-    pi_cp = array.array("I")
-    pi_cp.frombytes(zlib.decompress(base64.b64decode(lines[0])))
-    sum_cp = array.array("Q")
-    sum_cp.frombytes(zlib.decompress(base64.b64decode(lines[1])))
-    return pi_cp, sum_cp
+    raw = zlib.decompress(base64.b64decode(lines[0]))
+    records = struct.unpack("<" + "17s" * (len(raw) // 17), raw)
+    prod = zlib.decompress(base64.b64decode(lines[1]))
+    prod_low = struct.unpack("<" + "5s" * 16384, prod[:81920])
+    prod_high = struct.unpack("<" + "5s" * 16384, prod[81920:])
+    return records, prod_low, prod_high
 
 
-def answer_large(xs, patterns):
-    nb = len(patterns)
-    pc = bytearray(patterns.translate(PC))
-    pc[0] += 3
-    rs = bytearray(patterns.translate(RS))
-    rs[0] += 10
-    pi = array.array("I", accumulate(pc, initial=0))
-    pi[0] = 3
-    j_list = list(accumulate(map(mul, range(nb), pc), initial=0))
-    r_list = list(accumulate(rs, initial=0))
-    total = array.array("Q", map(add, map(mul, repeat(30), j_list), r_list))
-    total[0] = 10
-    pat = patterns
-    dc = DC
-    ds = DS
-    small = SMALL
-    out = []
-    ap = out.append
-    for x in xs:
-        if x < 5:
-            ap(small[x])
-            continue
-        b, r = divmod(x, 30)
-        i = pat[b] * 30 + r
-        c = dc[i]
-        ap(b"%d %d\n" % (pi[b] + c, total[b] + c * (x - r) + ds[i]))
-    return b"".join(out)
+class Bcd:
+    """SWAR BCD addition on packed fields of a fixed byte width."""
+
+    _cache = {}
+
+    def __init__(self, width, count):
+        key = (width, count)
+        masks = Bcd._cache.get(key)
+        if masks is None:
+            masks = (int.from_bytes(b"\x66" * (width * count), "little"),
+                     int.from_bytes(b"\x11" * (width * count), "little"))
+            Bcd._cache[key] = masks
+        self.six, self.one = masks
+
+    def add(self, a, b):
+        s = a + b
+        carry = ((s + self.six) ^ a ^ b) >> 4 & self.one
+        return s + carry * 6
 
 
-def answer_small(xs, patterns):
-    pi_cp, sum_cp = load_checkpoints()
-    pat = patterns
-    dc = DC
-    ds = DS
-    pc_t = PC
-    rs_t = RS
-    small = SMALL
-    out = []
-    ap = out.append
-    for x in xs:
-        if x < 5:
-            ap(small[x])
-            continue
-        b, r = divmod(x, 210)
-        count = pi_cp[b]
-        total = sum_cp[b]
-        base = 210 * b
-        sub = r // 30
-        idx = b * 7
-        for s in range(sub):
-            p = pat[idx + s]
-            c = pc_t[p]
-            count += c
-            total += c * (base + 30 * s) + rs_t[p]
-        i = pat[idx + sub] * 30 + (r - 30 * sub)
-        c = dc[i]
-        count += c
-        total += c * (base + 30 * sub) + ds[i]
-        ap(b"%d %d\n" % (count, total))
-    return b"".join(out)
+def solve(data, records, prod_low, prod_high):
+    xs = json.loads(b"[" + data.replace(b"\n", b",") + b"0]")[1:-1]
+    if len(xs) <= 20480:
+        return solve_xs(xs, records, prod_low, prod_high)
+    return b"".join(solve_xs(xs[i:i + 20480], records, prod_low, prod_high)
+                    for i in range(0, len(xs), 20480))
+
+
+def solve_xs(xs, records, prod_low, prod_high):
+    k = len(xs)
+    bs = list(map(floordiv, xs, repeat(210)))
+    rs = list(map(mod, xs, repeat(210)))
+    rec = b"".join(itemgetter(*bs)(records))
+    rs_bytes = bytes(rs)
+    bcd4 = Bcd(4, k)
+    delta = 0
+    for s in range(7):
+        masked = (int.from_bytes(rec[10 + s::17], "little")
+                  & int.from_bytes(rs_bytes.translate(MASK[s]), "little")
+                  ).to_bytes(k, "little")
+        field = bytearray(k * 4)
+        field[0::4] = masked.translate(POP)
+        field[1::4] = masked.translate(OFF_LOW[s])
+        field[2::4] = masked.translate(OFF_HIGH[s])
+        delta = bcd4.add(delta, int.from_bytes(field, "little"))
+    delta_bytes = delta.to_bytes(k * 4, "little")
+    count_col = delta_bytes[0::4].translate(BCD2BIN)
+    b_bytes = array.array("H", bs).tobytes()
+    idx = bytearray(k * 2)
+    idx[0::2] = b_bytes[0::2]
+    idx[1::2] = count_col
+    idx_low = array.array("H")
+    idx_low.frombytes(idx)
+    prod1 = b"".join(itemgetter(*idx_low)(prod_low))
+    idx[0::2] = b_bytes[1::2]
+    idx_high = array.array("H")
+    idx_high.frombytes(idx)
+    prod2 = b"".join(itemgetter(*idx_high)(prod_high))
+    bcd10 = Bcd(10, k)
+    field = bytearray(k * 10)
+    for j in range(10):
+        field[j::10] = rec[j::17]
+    total = int.from_bytes(field, "little")
+    field = bytearray(k * 10)
+    field[0::10] = delta_bytes[0::4]
+    for j in range(3):
+        field[3 + j::10] = delta_bytes[1 + j::4]
+    total = bcd10.add(total, int.from_bytes(field, "little"))
+    for prod in (prod1, prod2):
+        field = bytearray(k * 10)
+        for j in range(5):
+            field[3 + j::10] = prod[j::5]
+        total = bcd10.add(total, int.from_bytes(field, "little"))
+    bcd_bytes = total.to_bytes(k * 10, "little")
+    out = bytearray(b" " * (k * 21))
+    # pi digits, most significant first, leading zeros -> sentinel
+    mask = int.from_bytes(b"\x01" * k, "little")
+    for pos, byte_i in enumerate((2, 2, 1, 1, 0, 0)):
+        col = bcd_bytes[byte_i::10].translate(HIGH if pos % 2 == 0 else LOW)
+        if pos < 5:
+            leading = mask & int.from_bytes(col.translate(ISZERO), "little")
+            col = (int.from_bytes(col, "little")
+                   & ~(leading * 255)).to_bytes(k, "little")
+            mask = leading
+        out[pos::21] = col
+    mask = int.from_bytes(b"\x01" * k, "little")
+    for pos in range(7, 20):
+        d = 19 - pos
+        col = bcd_bytes[3 + d // 2::10].translate(HIGH if d % 2 else LOW)
+        if pos < 19:
+            leading = mask & int.from_bytes(col.translate(ISZERO), "little")
+            col = (int.from_bytes(col, "little")
+                   & ~(leading * 255)).to_bytes(k, "little")
+            mask = leading
+        out[pos::21] = col
+    out[20::21] = b"\n" * k
+    # fix x < 5 (checkpoint 0 counts primes 2, 3, 5)
+    x_bytes = array.array("I", xs).tobytes()
+    marker = x_bytes[1::4].translate(bytes(1 if i == 0 else 0 for i in range(256)))
+    start = 0
+    while True:
+        i = marker.find(1, start)
+        if i < 0:
+            break
+        if xs[i] < 5:
+            out[i * 21:(i + 1) * 21] = SMALL[xs[i]]
+        start = i + 1
+    return bytes(out).translate(None, b"\x00")
 
 
 def main():
@@ -126,13 +186,8 @@ def main():
     name = os.listdir(in_dir)[0]
     with open(os.path.join(in_dir, name), "rb") as fh:
         data = fh.read()
-    nums = list(map(int, data.split()))
-    xs = nums[1 : 1 + nums[0]]
-    patterns = load_patterns()
-    if len(xs) >= 30000:
-        text = answer_large(xs, patterns)
-    else:
-        text = answer_small(xs, patterns)
+    records, prod_low, prod_high = load_table()
+    text = solve(data, records, prod_low, prod_high)
     out_name = name[:-3] + ".out" if name.endswith(".in") else name + ".out"
     with open(os.path.join(out_dir, out_name), "wb") as fh:
         fh.write(text)
